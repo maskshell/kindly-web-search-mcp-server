@@ -286,3 +286,15 @@ module = [
     "tests.doubles.worker_process",
 ]
 disallow_any_expr = true
+
+# --- fork-only: Solid Forge gate toolchain (see FORK_WORKFLOW.md) ---
+[dependency-groups]
+dev = [
+    "import-linter>=2.12",
+    "pip-audit>=2.10.1",
+    "pylint>=4.0.6",
+    "pyright>=1.1.411",
+    "pytest-cov>=7.1.0",
+    "pytest-json-report>=1.5.0",
+    "ruff>=0.15.20",
+]

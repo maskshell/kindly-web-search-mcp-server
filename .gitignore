@@ -53,3 +53,16 @@ __pycache__/
 # bounds -- see the comment there, TEST_SUITE.md section 1.3, and
 # `tests/test_dependency_constraints.py`. It arrived that way once.
 uv.lock
+
+# --- fork-only lines (see FORK_WORKFLOW.md) ---
+.claude/parallel-dev/loop-state.json
+.claude/parallel-dev/runs/
+.env.solidforge
+/.graphiti.json
+/.semgrep.yml
+/.spectral.yaml
+/.vale.ini
+/uv.lock
+/FORK_WORKFLOW.md
+!.env.example
+!.env.solidforge.example
