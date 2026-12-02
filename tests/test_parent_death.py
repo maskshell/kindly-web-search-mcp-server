@@ -56,6 +56,7 @@ from kindly_web_search_mcp_server.scrape import (
     universal_html,
 )
 from tests.harness.anti_flake import (
+    POLL_SLICE_SECONDS,
     READINESS_TIMEOUT_SECONDS,
     REAP_TIMEOUT_SECONDS,
     kill_pid,
@@ -196,6 +197,61 @@ def _kill_survivors(pids: list[int]) -> None:
         kill_pid(pid)
 
 
+def _group_members(pgid: int) -> list[tuple[int, int, str]]:
+    """List a process group's members, on darwin
+
+    Darwin has no ``/proc`` to walk, so a group is enumerated the one way it
+    has: a ``ps`` whose selection is the group id. The read aims nothing, the
+    same concession :func:`wait_for_exec` makes for a comm; and a ``ps`` that
+    fails -- an empty group answers non-zero with nothing on stdout -- is read
+    as no members, not as an error.
+
+    Args:
+        pgid: The process group to enumerate.
+
+    Returns:
+        Each member's pid, its parent's pid, and the program it is running.
+    """
+    completed = subprocess.run(
+        ["ps", "-o", "pid=,ppid=,comm=", "-g", str(pgid)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    members: list[tuple[int, int, str]] = []
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0].isdecimal() and fields[1].isdecimal():
+            members.append((int(fields[0]), int(fields[1]), " ".join(fields[2:])))
+    return members
+
+
+def _wait_until_no_python_in_group(
+    pgid: int, *, timeout: float = REAP_TIMEOUT_SECONDS
+) -> bool:
+    """Wait, under a bound, for a group to hold no python-named member
+
+    Bounded polling rather than one probe, for the reason
+    :func:`wait_until_gone` is: a probe taken the instant a watcher was
+    signalled cannot tell a live one from an exiting one.
+
+    Args:
+        pgid: The process group to watch.
+        timeout: Seconds to wait before giving up.
+
+    Returns:
+        ``True`` once no member runs python, ``False`` if one still does at
+        the deadline.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if not any("python" in comm for _, _, comm in _group_members(pgid)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_SLICE_SECONDS)
+
+
 @linux_only
 @pytest.mark.subsystem
 def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed() -> None:
@@ -311,6 +367,101 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it_on_
                 "worker that launched it: its watcher did not fire."
             )
             survivors.remove(pids["browser_pid"])
+        finally:
+            _kill_survivors(survivors)
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed_on_darwin() -> None:
+    """Kill the launching process with SIGKILL and find its browser gone, on darwin
+
+    The Linux kernel case's darwin counterpart, on the shape the pool gives a
+    browser: one launching process, one wrapped command. macOS sends no
+    parent-death signal, so what has to fire is the watcher the wrapper forked:
+    it armed ``NOTE_EXIT`` on the launcher and strikes the browser's group --
+    itself included, which the design calls intended and harmless.
+
+    The wait past the ``exec`` is load-bearing, as on Linux: the launcher
+    returns with the wrapper still a Python interpreter, and a ``SIGKILL`` in
+    that window is caught by the wrapper's parent check rather than by the
+    watcher, so the case would pass without ever exercising the kqueue.
+    """
+    argv = [sys.executable, LAUNCHER, "browser", _stand_in(), STAND_IN_SECONDS]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            kill_pid(child.proc.pid)
+
+            assert wait_until_gone(browser_pid), (
+                f"the browser stand-in {browser_pid} outlived the process that "
+                "launched it: on darwin its watcher did not fire. That is an "
+                "orphaned browser."
+            )
+            survivors.remove(browser_pid)
+        finally:
+            _kill_survivors(survivors)
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_browsers_watcher_is_gone_when_the_browser_exits_normally_on_darwin() -> None:
+    """SIGTERM the browser itself and find its watcher gone with it
+
+    The group kill is the half of the watcher the other cases see; this is the
+    design's other, load-bearing half: the watcher's lifetime is its protected
+    process's lifetime on every path, so a graceful close -- what the pool's
+    own stop sends -- must leave no watcher behind in a dead-and-maybe-reused
+    group, where a later launcher death would find one ready to fire at it.
+
+    After the ``exec`` the watcher is not a pid anything announced. It is the
+    wrapper's fork child, alive in the browser's own group: the launch made
+    the wrapper a group leader and the fork keeps its child in that group. So
+    the group is where the watcher is looked for, and the check that a python
+    is there first, parented to the pid the ``exec`` kept, is what stops this
+    case passing vacuously against a launch that ran unwrapped and forked
+    nothing.
+    """
+    argv = [sys.executable, LAUNCHER, "browser", _stand_in(), STAND_IN_SECONDS]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            pgid = os.getpgid(browser_pid)
+            watchers = {
+                (pid, parent)
+                for pid, parent, comm in _group_members(pgid)
+                if "python" in comm
+            }
+            assert watchers, (
+                f"no watcher of the browser {browser_pid} was ever in its "
+                f"group {pgid}: the launch ran unwrapped, so the watcher "
+                "checked below never existed and the case proves nothing."
+            )
+            assert {parent for _, parent in watchers} == {browser_pid}, (
+                f"the python in the browser's group is not the wrapper's fork "
+                f"child: {watchers}."
+            )
+
+            os.kill(browser_pid, signal.SIGTERM)
+            assert wait_until_gone(browser_pid), (
+                f"the stand-in {browser_pid} survived its SIGTERM, so whatever "
+                "the watcher check below says is about nothing: no browser "
+                "exited."
+            )
+            survivors.remove(browser_pid)
+
+            assert _wait_until_no_python_in_group(pgid), (
+                f"the browser {browser_pid} exited normally and a watcher "
+                f"stayed in its group {pgid}: the watcher's lifetime is to be "
+                "its protected process's, on every path, not only the ones "
+                "that end in a group kill."
+            )
         finally:
             _kill_survivors(survivors)
 
