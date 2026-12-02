@@ -71,28 +71,15 @@ main thread and on Windows nothing is installed.
 **R4 — Works with both transports.** stdio (`anyio.run`) and the HTTP transports
 (uvicorn, which captures `SIGINT`/`SIGTERM` itself and re-raises them).
 
-**R5 — A browser dies with the process that launched it (Linux).** Every
-Chromium started through `_launch_chromium` — pooled and one-shot — is sent
-`SIGKILL` by the kernel when its launching process dies, however it dies.
-*Except* a browser whose launcher does not `exec` it directly or passes through
-a set-id or capability-bearing binary (snap); §1.7 "Known limits".
+**R5 — A browser dies with the process that launched it (Linux, macOS).** On Linux, every Chromium started through `_launch_chromium` — pooled and one-shot — is sent `SIGKILL` by the kernel when its launching process dies, however it dies. On macOS, which has no parent-death signal, every Chromium started through `_launch_chromium` is killed when its launching process dies, by the watcher's `SIGKILL` to its process group (the §1.7 finding that killing the browser process alone suffices was measured on Linux, Chrome for Testing 147; darwin does not rely on it — the group kill reaches the helpers regardless of their own exit behaviour). *Except*, on Linux only, a browser whose launcher does not `exec` it directly or passes through a set-id or capability-bearing binary (snap); §1.7 "Known limits". The exception has no darwin counterpart: it exists because the kernel clears the setting across those chains, and a kqueue watcher has no equivalent clearing rule.
 
-**R6 — The worker dies with the server (Linux).** The nodriver worker is sent
-`SIGKILL` by the kernel when the server that spawned it dies. A worker started
-by hand is unaffected.
+**R6 — The worker dies with the server (Linux, macOS).** On Linux the nodriver worker is sent `SIGKILL` by the kernel when the server that spawned it dies. On macOS the worker is killed when the server that spawned it dies, by the watcher it spawns, at its pid alone; the browser's own watcher then closes the browser, completing the same chain. A worker started by hand is unaffected.
 
 **R7 — The parent-death setting has no race.** A child whose parent died before
 the setting took effect exits instead of running. The setting is made first and
 the parent checked second.
 
-**R8 — The launch is otherwise unchanged.** Same pid, same session and process
-group leadership, same environment, same signal dispositions as a direct spawn;
-a missing executable still raises `FileNotFoundError` at the spawn. On macOS and
-Windows the spawned command line is exactly what it was. Failing to make the
-setting never prevents the process from running. One error reads differently:
-an executable that cannot be run although it is marked executable (wrong
-architecture) used to fail at the spawn and now shows as a browser that exited
-early.
+**R8 — The launch is otherwise unchanged.** Same pid, same session and process group leadership, same environment, same signal dispositions as a direct spawn — on macOS as on Linux, the wrapper's exec path resets `SIGPIPE` and `SIGXFSZ`, so the dispositions stay a direct spawn's; a missing executable still raises `FileNotFoundError` at the spawn. On Windows the spawned command line is exactly what it was; on macOS the wrapper prepends itself and the launching pid, as on Linux. Failing to make the setting never prevents the process from running. One error reads differently: an executable that cannot be run although it is marked executable (wrong architecture) used to fail at the spawn and now shows as a browser that exited early.
 
 **R9 — Documented.** `SYSTEM_DESIGN.md` §1.7; the browser-reuse notes in
 `README.md` (Troubleshooting); "Process and port lifecycle" in
@@ -163,8 +150,7 @@ limits.
   become `sleep`: its parent is the launcher, it leads its own process group
   and its own session, `SIGPIPE` and `SIGXFSZ` are at their default action, and
   a variable from the launcher's environment is in its environment.
-- AC8.2 `_wrap_command` returns the command unchanged when `sys.platform` is not
-  `linux`.
+- AC8.2 `_wrap_command` returns the command unchanged on `win32`, and on `darwin` the wrapped command `[sys.executable, "-P", "-S", <parent_death.py>, <own pid>, *command]` — the shape AC8.4 states for Linux.
 - AC8.3 On Linux `_wrap_command` raises `FileNotFoundError` naming an
   executable that does not exist, and `PermissionError` naming one that exists
   and cannot be executed.
