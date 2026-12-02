@@ -296,7 +296,14 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it(
         tmp_path: Per-test directory for the worker's pid file.
     """
     pid_file = tmp_path / "pids.json"
-    argv = [sys.executable, LAUNCHER, "server", str(pid_file), _stand_in(), STAND_IN_SECONDS]
+    argv = [
+        sys.executable,
+        LAUNCHER,
+        "server",
+        str(pid_file),
+        _stand_in(),
+        STAND_IN_SECONDS,
+    ]
     with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
         pids = _read_pid_file(pid_file)
         survivors = [pids["browser_pid"], pids["worker_pid"]]
@@ -374,7 +381,9 @@ def test_killing_the_server_takes_its_worker_and_the_workers_browser_with_it_on_
 
 @darwin_only
 @pytest.mark.subsystem
-def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed_on_darwin() -> None:
+def test_a_browser_is_killed_when_the_process_that_launched_it_is_killed_on_darwin() -> (
+    None
+):
     """Kill the launching process with SIGKILL and find its browser gone, on darwin
 
     The Linux kernel case's darwin counterpart, on the shape the pool gives a
@@ -1028,3 +1037,15 @@ def test_the_module_exposes_no_public_function() -> None:
     ]
 
     assert public == []
+
+
+def test_the_worker_watcher_stop_is_a_no_op_before_any_spawn() -> None:
+    """Stopping the worker's watcher before any spawn is a no-op
+
+    Regression case for a missing module-level ``_PARENT_WATCHER``
+    initializer: the stop runs in ``main``'s ``finally`` on every exit path,
+    and an uninitialized name there turned every early-return exit into a
+    ``NameError`` and a nonzero worker status, on every platform.
+    """
+    assert nodriver_worker._PARENT_WATCHER is None
+    nodriver_worker._stop_parent_watcher()

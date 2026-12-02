@@ -1277,6 +1277,9 @@ async def _main_async(args: argparse.Namespace) -> int:
     return 0
 
 
+_PARENT_WATCHER: subprocess.Popen[bytes] | None = None
+
+
 def _spawn_parent_watcher() -> None:
     """Stand up the watcher that kills this worker when its server dies, on darwin
 

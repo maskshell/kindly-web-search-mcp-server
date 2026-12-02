@@ -162,6 +162,9 @@ def _pid_is_alive(pid: int) -> bool:
     Returns:
         Whether the kernel still has the process.
     """
+    # A zombie answers kill(pid, 0) too, so the poll fallback can lag a
+    # dead-but-unreaped pid until its parent (ours, or launchd once orphaned)
+    # reaps it; the kqueue path is event-driven and does not care.
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -261,16 +264,21 @@ def _watch(
     except OSError:
         _watch_by_polling(launcher_pid, protected_pid, target_pid, kill_group_pid)
     try:
-        watcher.control(
+        # A refused change comes back as a KQ_EV_ERROR event rather than an
+        # error from control itself, so the arm asks for one event back: a
+        # rejected filter is seen here instead of being dropped silently.
+        rejected = watcher.control(
             [
                 select.kevent(
                     pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT
                 )
                 for pid in (launcher_pid, protected_pid)
             ],
-            0,
+            1,
             0,
         )
+        if any(event.flags & select.KQ_EV_ERROR for event in rejected):
+            raise OSError("kqueue refused a NOTE_EXIT filter")
     except OSError:
         watcher.close()
         _watch_by_polling(launcher_pid, protected_pid, target_pid, kill_group_pid)
@@ -282,16 +290,18 @@ def _watch(
         _kill_target(target_pid, kill_group_pid)
         os._exit(0)
     try:
-        while True:
-            for event in watcher.control(None, 2, None):
-                if event.ident == protected_pid:
-                    os._exit(0)
-                if _pid_is_alive(protected_pid):
-                    _kill_target(target_pid, kill_group_pid)
+        for event in watcher.control(None, 2, None):
+            if event.ident == protected_pid:
                 os._exit(0)
+            if _pid_is_alive(protected_pid):
+                _kill_target(target_pid, kill_group_pid)
+            os._exit(0)
     except OSError:
         watcher.close()
         _watch_by_polling(launcher_pid, protected_pid, target_pid, kill_group_pid)
+    # Unreachable: every event branch exits, and control with a None timeout
+    # blocks. A guard for the type system and against a future early return.
+    os._exit(0)
 
 
 def _watch_from_cli(argv: list[str]) -> NoReturn:
@@ -356,8 +366,9 @@ def _main(argv: list[str]) -> None:
             raise SystemExit(1)
     else:
         _die_with_parent(expected_parent_pid)
-    for signum in (signal.SIGPIPE, signal.SIGXFSZ):
-        signal.signal(signum, signal.SIG_DFL)
+    if os.name == "posix":  # Windows lacks both signals; it never reaches the wrap.
+        for signum in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(signum, signal.SIG_DFL)
     if sys.platform == "darwin":
         # The pid that is about to become the browser's, taken before the
         # fork: the child must guard and strike the wrapper's pid, which the
