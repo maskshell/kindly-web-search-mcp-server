@@ -59,10 +59,12 @@ uv.lock
 .claude/parallel-dev/runs/
 .env.solidforge
 /.graphiti.json
+/.llm-provider.*.json
 /.semgrep.yml
 /.spectral.yaml
 /.vale.ini
 /uv.lock
 /FORK_WORKFLOW.md
+/workspace/
 !.env.example
 !.env.solidforge.example
