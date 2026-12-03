@@ -73,7 +73,7 @@ One extra process per browser for the browser's lifetime, on macOS only — and 
 - The module's hermetic cases pass on every platform; the Linux-only cases still skip on darwin, and the new darwin cases still skip on Linux.
 - `tests/test_browser_shutdown_signals.py`, `tests/test_worker_runner.py`, `tests/test_chromium_pool_idle_close.py` pass unchanged: no regression.
 - Mutation-checked on darwin: with the darwin branch taken out of `_wrap_command`, the new `SIGKILL` cases fail with "outlived the process that launched it"; with the worker's watcher spawn removed, the chain case fails.
-- Measured end to end with a real browser and real pool on darwin, as the Linux step was: server killed with `SIGKILL`, every browser process gone within 0.5 s (the Linux step's bound), with the sandbox on and with `--no-sandbox`.
+- Measured end to end with a real browser and real pool on darwin, as the Linux step was: server killed with `SIGKILL`, every browser process gone within 0.5 s (the Linux step's bound, kept as the acceptance bound; §1.7 carries the tighter darwin reap metric, 0.0703–0.0769 s — the 0.48–0.51 s chain-case figure is spawn-heavy harness wall time, not the bound), with the sandbox on and with `--no-sandbox`.
 
 ## Implementation notes
 

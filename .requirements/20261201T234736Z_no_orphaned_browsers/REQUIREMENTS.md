@@ -177,7 +177,7 @@ empty and this change does not open it.
 |---|---|---|---|
 | `tests/test_parent_death.py` | AC5.2, AC6.2, AC6.3, AC6.4, AC8.2, AC8.3, AC8.4, AC8.6, AC8.7, AC8.8 | none (hermetic) | everywhere |
 | `tests/test_parent_death.py` | AC7.2, AC8.5, the exit of AC7.1 with doubles | none (hermetic) | Linux (`SIGKILL` is not defined on Windows) |
-| `tests/test_parent_death.py` | AC5.1, AC6.1, AC7.1, AC8.1 | `subsystem` | Linux; skipped elsewhere |
+| `tests/test_parent_death.py` | AC5.1, AC6.1, AC7.1, AC8.1 | `subsystem` | Linux; macOS runs the darwin watcher counterparts of AC5.1, AC6.1 and AC8.1; skipped on Windows |
 | `tests/test_browser_shutdown_signals.py` | AC2.3, AC2.4, AC3.1–AC3.4 | none (hermetic) | POSIX (in CI: Linux only) |
 | `tests/test_browser_shutdown_signals.py` | AC3.5 | none (hermetic) | Windows |
 | `tests/test_browser_shutdown_signals.py` | AC1.1, AC1.2, AC2.1, AC2.2, AC4.1 (transport × signal) | `subsystem`, `slow` | POSIX (in CI: Linux only); skipped on Windows |
