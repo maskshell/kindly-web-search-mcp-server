@@ -23,8 +23,17 @@ has_file() { printf '%s\n' "$changed" | grep -qxF "$1"; }
 leak() { printf '  LEAK: %s\n' "$1"; fail=1; }
 
 # 1. Fork-only WHOLE files — must never appear in an upstream PR diff.
-for f in .importlinter.ini .env.solidforge.example scripts/fork-pr-check.sh scripts/hooks/pre-push .markdownlint.json; do
+#    The credential files (.env.solidforge, .llm-provider.*.json) are
+#    gitignored on `local` only: on a pr/* branch, whose .gitignore is
+#    main's, they sit unignored and a careless `git add -A` would stage
+#    them — which is exactly what this list exists to catch.
+for f in .importlinter.ini .env.solidforge .env.solidforge.example scripts/fork-pr-check.sh scripts/hooks/pre-push .markdownlint.json FORK_WORKFLOW.md; do
   if has_file "$f"; then leak "fork-only file '$f' is in the PR diff"; fi
+done
+for f in $changed; do
+  case "$f" in
+    .llm-provider.*.json) leak "fork-only provider profile '$f' is in the PR diff" ;;
+  esac
 done
 
 # 2. Fork-only SECTIONS in shared files (detect ADDED diff lines matching fork markers).
@@ -36,7 +45,7 @@ fi
 
 if has_file .gitignore; then
   if git diff "${BASE}..${BRANCH}" -- .gitignore \
-      | grep -Eq '^\+(\.claude/parallel-dev|\.env\.solidforge|/\.graphiti\.json|/\.semgrep\.yml|/\.spectral\.yaml|/\.vale\.ini|/uv\.lock|!\.env\.solidforge\.example)'; then
+      | grep -Eq '^\+(\.claude/parallel-dev|\.env\.solidforge|/\.graphiti\.json|/\.llm-provider\.\*\.json|/\.semgrep\.yml|/\.spectral\.yaml|/\.vale\.ini|/uv\.lock|!\.env\.solidforge\.example)'; then
     leak ".gitignore: added fork-local ignore pattern(s)"
   fi
 fi
