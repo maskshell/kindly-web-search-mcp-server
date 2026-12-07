@@ -151,7 +151,7 @@ limits.
   and its own session, `SIGPIPE` and `SIGXFSZ` are at their default action, and
   a variable from the launcher's environment is in its environment.
 - AC8.2 `_wrap_command` returns the command unchanged on `win32`, and on `darwin` the wrapped command `[sys.executable, "-P", "-S", <parent_death.py>, <own pid>, *command]` — the shape AC8.4 states for Linux.
-- AC8.3 On Linux `_wrap_command` raises `FileNotFoundError` naming an
+- AC8.3 On Linux and macOS `_wrap_command` raises `FileNotFoundError` naming an
   executable that does not exist, and `PermissionError` naming one that exists
   and cannot be executed.
 - AC8.4 On Linux the wrapped command is

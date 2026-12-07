@@ -162,9 +162,6 @@ def _pid_is_alive(pid: int) -> bool:
     Returns:
         Whether the kernel still has the process.
     """
-    # A zombie answers kill(pid, 0) too, so the poll fallback can lag a
-    # dead-but-unreaped pid until its parent (ours, or launchd once orphaned)
-    # reaps it; the kqueue path is event-driven and does not care.
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -206,6 +203,12 @@ def _watch_by_polling(
     death ending the watcher. The protection is unchanged; only the wake-up
     latency grows.
 
+    One corpse stays beyond this path's sight: a launcher that died unreaped
+    reads alive to ``kill(pid, 0)`` until something reaps it, and only the
+    kqueue path can treat such a corpse as the death it is. This path runs
+    where the kernel refused to arm at all, so the corpse's own refusal
+    never arrives here.
+
     Args:
         launcher_pid: The pid whose death pulls the trigger.
         protected_pid: The pid whose death disarms the watcher.
@@ -228,22 +231,31 @@ def _watch(
     """Kill the target when the launcher dies, and stop when the protected does
 
     The kernel watches both pids through one kqueue, each armed with
-    ``NOTE_EXIT`` in a single registration that precedes every probe and
-    every wait, because kqueue reports nothing for a death that happened
-    before it. Then each pid is probed once — the darwin counterpart of the
-    Linux wrapper's parent check after ``prctl`` — so a launcher or a
-    protected process that died inside the arming window is caught by a
-    probe, not missed by an event that was never queued. From then on the
-    event is trusted: a ``NOTE_EXIT`` on the launcher is itself the proof of
-    death, and the launcher's pid is never re-checked before the kill, where
-    a reused pid would succeed and suppress a warranted one. The guard that
-    fires validates the target through the other filter: the kill lands only
-    while the protected process was alive at a probe, so a group is never
-    struck through a dead-and-maybe-reused leader.
+    ``NOTE_EXIT`` in a registration of its own, every registration preceding
+    every probe and every wait, because kqueue reports nothing for a death
+    that happened before it. The filters register one at a time, not as one
+    changelist: kqueue refuses to arm a process that is already a zombie
+    (``ESRCH``), and one refused entry fails the whole changelist, which
+    would disarm both filters for one corpse. The launcher's refusal is
+    taken for the death it is — a zombie reads alive to ``kill(pid, 0)``, so
+    no probe would catch it. Then each pid is probed once — the darwin
+    counterpart of the Linux wrapper's parent check after ``prctl`` — so a
+    launcher or a protected process that died inside the arming window and
+    left no corpse is caught by a probe, not missed by an event that was
+    never queued. From then on the event is trusted: a ``NOTE_EXIT`` on the
+    launcher is itself the proof of death, and the launcher's pid is never
+    re-checked before the kill, where a reused pid would succeed and
+    suppress a warranted one. The guard that fires validates the target
+    through the other filter: the kill lands only while the protected
+    process was alive at a probe, so a group is never struck through a
+    dead-and-maybe-reused leader.
 
     A registration the kernel refuses (a sandbox, an unexpected ``EPERM``)
     degrades to :func:`_watch_by_polling`, as does any later kqueue failure:
-    the protection stays, and only the wake-up latency grows.
+    the protection stays, and only the wake-up latency grows. The launcher
+    filter's ``ESRCH`` does not degrade — it is itself the death — and the
+    protected filter's ``ESRCH`` ends the watcher, its protected process
+    having died unwatched.
 
     Never returns: every way out is ``os._exit``, so a forked watcher never
     runs its parent's cleanup. Nothing is written anywhere.
@@ -263,25 +275,49 @@ def _watch(
         watcher = select.kqueue()
     except OSError:
         _watch_by_polling(launcher_pid, protected_pid, target_pid, kill_group_pid)
+    # One corpse, one filter. kqueue refuses to arm NOTE_EXIT on a process
+    # that is already a zombie (ESRCH), and one refused entry fails a whole
+    # shared changelist -- so the filters register one at a time, and the
+    # launcher's refusal is taken for the death it is: a zombie reads alive
+    # to kill(pid, 0), so the probes below could never catch it.
     try:
-        # A refused change comes back as a KQ_EV_ERROR event rather than an
-        # error from control itself, so the arm asks for one event back: a
-        # rejected filter is seen here instead of being dropped silently.
-        rejected = watcher.control(
+        watcher.control(
             [
                 select.kevent(
-                    pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT
+                    launcher_pid,
+                    select.KQ_FILTER_PROC,
+                    select.KQ_EV_ADD,
+                    select.KQ_NOTE_EXIT,
                 )
-                for pid in (launcher_pid, protected_pid)
             ],
-            1,
+            0,
             0,
         )
-        if any(event.flags & select.KQ_EV_ERROR for event in rejected):
-            raise OSError("kqueue refused a NOTE_EXIT filter")
-    except OSError:
+    except OSError as refused:
         watcher.close()
+        if refused.errno == errno.ESRCH:
+            if _pid_is_alive(protected_pid):
+                _kill_target(target_pid, kill_group_pid)
+            os._exit(0)
         _watch_by_polling(launcher_pid, protected_pid, target_pid, kill_group_pid)
+    try:
+        watcher.control(
+            [
+                select.kevent(
+                    protected_pid,
+                    select.KQ_FILTER_PROC,
+                    select.KQ_EV_ADD,
+                    select.KQ_NOTE_EXIT,
+                )
+            ],
+            0,
+            0,
+        )
+    except OSError:
+        # The protected process died before this registration and left a
+        # corpse the kernel refuses to arm: its death ends the watcher.
+        watcher.close()
+        os._exit(0)
     launcher_was_alive = _pid_is_alive(launcher_pid)
     protected_was_alive = _pid_is_alive(protected_pid)
     if not protected_was_alive:
@@ -290,18 +326,16 @@ def _watch(
         _kill_target(target_pid, kill_group_pid)
         os._exit(0)
     try:
-        for event in watcher.control(None, 2, None):
-            if event.ident == protected_pid:
+        while True:
+            for event in watcher.control(None, 2, None):
+                if event.ident == protected_pid:
+                    os._exit(0)
+                if _pid_is_alive(protected_pid):
+                    _kill_target(target_pid, kill_group_pid)
                 os._exit(0)
-            if _pid_is_alive(protected_pid):
-                _kill_target(target_pid, kill_group_pid)
-            os._exit(0)
     except OSError:
         watcher.close()
         _watch_by_polling(launcher_pid, protected_pid, target_pid, kill_group_pid)
-    # Unreachable: every event branch exits, and control with a None timeout
-    # blocks. A guard for the type system and against a future early return.
-    os._exit(0)
 
 
 def _watch_from_cli(argv: list[str]) -> NoReturn:
@@ -366,13 +400,17 @@ def _main(argv: list[str]) -> None:
             raise SystemExit(1)
     else:
         _die_with_parent(expected_parent_pid)
-    if os.name == "posix":  # Windows lacks both signals; it never reaches the wrap.
-        for signum in (signal.SIGPIPE, signal.SIGXFSZ):
-            signal.signal(signum, signal.SIG_DFL)
+    for signum in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(signum, signal.SIG_DFL)
     if sys.platform == "darwin":
         # The pid that is about to become the browser's, taken before the
         # fork: the child must guard and strike the wrapper's pid, which the
         # exec keeps, never its own, which is nobody's after the fork.
+        # The forked watcher holds this wrapper's descriptors until it exits,
+        # the browser's pipes among them, so a parent reading those pipes sees
+        # EOF only then; the guard filter bounds that wait to the browser's
+        # own lifetime. (The worker's spawned watcher takes DEVNULL streams,
+        # so it cannot delay anything's EOF.)
         protected_pid = os.getpid()
         watcher_pid = os.fork()
         if watcher_pid == 0:

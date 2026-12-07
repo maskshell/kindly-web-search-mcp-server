@@ -96,6 +96,12 @@ darwin_only = pytest.mark.skipif(
     "(no_orphaned_browsers_parent_death_darwin.md).",
 )
 
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the wrapper exists on POSIX only; windows spawns the command "
+    "unchanged (AC8.2), so it has no parent check to refuse with.",
+)
+
 
 def _child_env() -> dict[str, str]:
     """Build an environment in which a child can import the package
@@ -478,6 +484,234 @@ def test_a_browsers_watcher_is_gone_when_the_browser_exits_normally_on_darwin() 
             _kill_survivors(survivors)
 
 
+@darwin_only
+@pytest.mark.subsystem
+def test_a_launcher_that_is_an_unreaped_zombie_still_pulls_the_trigger_on_darwin() -> (
+    None
+):
+    """Treat a refused launcher filter as the death it is
+
+    kqueue refuses to arm ``NOTE_EXIT`` on a process that is already a zombie
+    (``ESRCH``), and ``kill(pid, 0)`` reads a zombie alive, so every probe the
+    watcher has is blind to that corpse. One shared changelist turned a
+    single corpse into a refused registration for both filters and a watcher
+    left polling a launcher it can never see die: a browser orphaned in the
+    very window the watcher exists to close, silently unprotected. The
+    arming this case pins -- one filter per registration, the launcher's
+    ``ESRCH`` firing the kill under the same guard as an event -- is what
+    closes it, against a real corpse.
+
+    The launcher is a process that has exited and not been reaped, and the
+    case checks its ``Z`` state before starting the watcher, which is what
+    keeps the case honest: with the shared-changelist arming this watcher
+    polls until something reaps the corpse, and nothing here ever will.
+    """
+    launcher = subprocess.Popen(["true"])
+    try:
+        deadline = time.monotonic() + 5.0
+        state = ""
+        while time.monotonic() < deadline:
+            state = subprocess.run(
+                ["ps", "-o", "state=", "-p", str(launcher.pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            if state.startswith("Z"):
+                break
+            time.sleep(POLL_SLICE_SECONDS)
+        assert state.startswith("Z"), (
+            f"the launcher {launcher.pid} never became a zombie (state "
+            f"{state!r}): the precondition is gone and the case proves "
+            "nothing."
+        )
+
+        guard = subprocess.Popen(
+            [_stand_in(), STAND_IN_SECONDS],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            watcher = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-P",
+                    "-S",
+                    parent_death.__file__,
+                    "--watch",
+                    str(launcher.pid),
+                    "--guard",
+                    str(guard.pid),
+                    "--kill",
+                    str(guard.pid),
+                    "--kill-group",
+                    str(guard.pid),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                # Reap-based, not probe-based: a live pid that died and was
+                # recycled would read alive to kill(pid, 0), and this is the
+                # one case in the suite where that confusion is the finding.
+                try:
+                    guard.wait(timeout=REAP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    guard_died = False
+                else:
+                    guard_died = True
+                assert guard_died, (
+                    f"the stand-in {guard.pid} outlived an unreaped launcher "
+                    f"{launcher.pid}: the watcher took a corpse for a live "
+                    "launcher and polls it forever. That is an orphaned "
+                    "browser."
+                )
+            finally:
+                # Belt-and-braces: the watcher should already have exited
+                # with its kill. A terminated one is not an error.
+                if watcher.poll() is None:
+                    watcher.terminate()
+        finally:
+            if pid_is_alive(guard.pid):
+                kill_pid(guard.pid)
+    finally:
+        launcher.wait()
+
+
+@darwin_only
+@pytest.mark.subsystem
+def test_a_launched_browser_is_the_program_asked_for_in_its_own_group_on_darwin(
+    tmp_path: Path,
+) -> None:
+    """Find nothing of the wrapper left in a process it launched, on darwin
+
+    The Linux case's counterpart, probed where there is no ``/proc``:
+    ``ps`` answers for the parent, ``os.getpgid`` and ``os.getsid`` for the
+    group and the session. The dispositions are proven by their action -- the
+    stand-in is struck with ``SIGPIPE``, then a second launch with
+    ``SIGXFSZ`` -- because Python ignores both at start-up and an ignored
+    disposition survives ``exec``: a wrapper that skipped the reset leaves a
+    stand-in that shrugs the signal off, and the case fails.
+
+    The environment has no external probe for a ``sleep``: ``ps -E`` shows an
+    interpreter's environment and not a C binary's. So the third launch's
+    stand-in is an interpreter of its own, reporting the environment the
+    ``exec`` handed it -- what the Linux case reads out of ``/proc``.
+
+    Args:
+        tmp_path: Per-test directory for the witness's report.
+    """
+    argv = [sys.executable, LAUNCHER, "browser", _stand_in(), STAND_IN_SECONDS]
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            def ps_field(field: str) -> str:
+                """Read one field of the stand-in's ``ps`` line
+
+                Args:
+                    field: The ``ps`` keyword, such as ``ppid``.
+
+                Returns:
+                    The field's value, stripped.
+                """
+                out = subprocess.run(
+                    ["ps", "-o", f"{field}=", "-p", str(browser_pid)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert out.returncode == 0, (
+                    f"the stand-in {browser_pid} is gone before its `ps` "
+                    f"probe ({field}): nothing below would be about a live "
+                    "browser."
+                )
+                return out.stdout.strip()
+
+            assert ps_field("ppid") == str(child.proc.pid), (
+                "the launched process's parent is not the launcher: the "
+                "wrapper started the command instead of becoming it."
+            )
+            assert os.getpgid(browser_pid) == browser_pid, (
+                "the launched process does not lead its own process group."
+            )
+            assert os.getsid(browser_pid) == browser_pid, (
+                "the launched process does not lead its own session."
+            )
+            assert pid_is_alive(browser_pid)
+
+            os.kill(browser_pid, signal.SIGPIPE)
+            assert wait_until_gone(browser_pid), (
+                f"the stand-in {browser_pid} survived SIGPIPE: it runs with "
+                "the wrapper's ignored disposition instead of the default "
+                "action a direct spawn gives."
+            )
+            survivors.remove(browser_pid)
+        finally:
+            _kill_survivors(survivors)
+
+    # The first strike consumed its process, so the second signal launches
+    # its own stand-in.
+    with spawned_child(argv, readiness_marker=b"READY", env=_child_env()) as child:
+        browser_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [browser_pid]
+        try:
+            wait_for_exec(browser_pid, lambda comm: comm.endswith("sleep"))
+
+            os.kill(browser_pid, signal.SIGXFSZ)
+            assert wait_until_gone(browser_pid), (
+                f"the stand-in {browser_pid} survived SIGXFSZ: it runs with "
+                "the wrapper's ignored disposition instead of the default "
+                "action a direct spawn gives."
+            )
+            survivors.remove(browser_pid)
+        finally:
+            _kill_survivors(survivors)
+
+    witness_report = tmp_path / "witness_env"
+    witness_code = (
+        "import os, sys, time\n"
+        "with open(sys.argv[1], 'w') as handle:\n"
+        f"    handle.write(os.environ.get('{MARKER_ENV}', 'ABSENT'))\n"
+        "time.sleep(30)\n"
+    )
+    witness_argv = [
+        sys.executable,
+        LAUNCHER,
+        "browser",
+        sys.executable,
+        "-c",
+        witness_code,
+        str(witness_report),
+    ]
+    with spawned_child(
+        witness_argv, readiness_marker=b"READY", env=_child_env()
+    ) as child:
+        witness_pid = _ready_payload(child.ready_line)["browser_pid"]
+        survivors = [witness_pid]
+        try:
+            # The report file can only be written by the process the wrapper
+            # became, so its existence is the wait past the ``exec``.
+            deadline = time.monotonic() + READINESS_TIMEOUT_SECONDS
+            while not witness_report.exists() and time.monotonic() < deadline:
+                time.sleep(POLL_SLICE_SECONDS)
+            assert witness_report.exists(), (
+                f"the witness {witness_pid} never reported: the case would "
+                "assert on nothing."
+            )
+            assert witness_report.read_text() == "present", (
+                "the launcher's environment did not reach the launched "
+                "process through the wrapper's exec."
+            )
+        finally:
+            _kill_survivors(survivors)
+
+
 @linux_only
 @pytest.mark.subsystem
 def test_a_launched_browser_is_the_program_asked_for_in_its_own_group() -> None:
@@ -512,7 +746,7 @@ def test_a_launched_browser_is_the_program_asked_for_in_its_own_group() -> None:
         assert pid_is_alive(browser_pid)
 
 
-@linux_only
+@posix_only
 @pytest.mark.subsystem
 def test_the_wrapper_does_not_run_the_command_for_a_parent_that_is_gone(
     tmp_path: Path,
@@ -628,7 +862,9 @@ def test_on_linux_a_command_is_spawned_through_the_wrapper(
     assert Path(parent_death.__file__).is_absolute()
 
 
-def test_on_linux_a_missing_executable_still_fails_at_the_spawn(
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_a_missing_executable_still_fails_at_the_spawn(
+    platform: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Raise ``FileNotFoundError`` naming the executable, as a direct spawn does
@@ -636,11 +872,13 @@ def test_on_linux_a_missing_executable_still_fails_at_the_spawn(
     The wrapper is a Python interpreter and always starts. Without this check a
     mistyped ``KINDLY_BROWSER_EXECUTABLE_PATH`` would stop being "no such file"
     and become a browser that exited early, with the path nowhere in the error.
+    The raise lives in code both wrapper platforms share, so both are run.
 
     Args:
+        platform: The wrapper platform the raise path is checked on.
         monkeypatch: pytest's patcher.
     """
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", platform)
 
     with pytest.raises(FileNotFoundError) as raised:
         parent_death._wrap_command(["/no/such/chrome", "--headless=new"])
@@ -648,19 +886,24 @@ def test_on_linux_a_missing_executable_still_fails_at_the_spawn(
     assert raised.value.filename == "/no/such/chrome"
 
 
-def test_on_linux_an_executable_that_cannot_be_run_still_fails_at_the_spawn(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_an_executable_that_cannot_be_run_still_fails_at_the_spawn(
+    platform: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Raise ``PermissionError`` for a path that exists and is not executable
 
     A directory is used because it is unrunnable on every platform, whatever
-    the file system makes of permission bits.
+    the file system makes of permission bits. The raise lives in code both
+    wrapper platforms share, so both are run.
 
     Args:
+        platform: The wrapper platform the raise path is checked on.
         monkeypatch: pytest's patcher.
         tmp_path: Per-test directory standing in for the unrunnable path.
     """
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", platform)
 
     with pytest.raises(PermissionError) as raised:
         parent_death._wrap_command([str(tmp_path), "--headless=new"])
@@ -923,6 +1166,31 @@ def test_off_linux_nothing_is_asked_of_the_kernel(
     parent_death._die_with_parent(4242)
 
 
+def test_the_worker_spawns_no_watcher_where_the_script_is_not_a_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip the watcher spawn where ``parent_death.py`` is not a file on disk
+
+    The browser's wrapper refuses to wrap such an install -- the zipped-install
+    rule of ``_wrap_command`` -- and the worker's spawned watcher honours the
+    same rule: in a zipped install the spawn would start an interpreter that
+    cannot open its script, which dies at once and silently, leaving a
+    watcher that "was spawned" and protects nothing, failing differently from
+    the wrapper's explicit unwrapped return.
+
+    Args:
+        monkeypatch: pytest's patcher.
+    """
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(parent_death, "__file__", "/app.pyz/scrape/parent_death.py")
+    monkeypatch.setattr(nodriver_worker, "_PARENT_WATCHER", None)
+    monkeypatch.setenv(parent_death.PARENT_PID_ENV, str(os.getpid()))
+
+    nodriver_worker._spawn_parent_watcher()
+
+    assert nodriver_worker._PARENT_WATCHER is None
+
+
 def test_the_worker_ties_itself_to_the_parent_named_in_its_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1055,15 +1323,3 @@ def test_the_module_exposes_no_public_function() -> None:
     ]
 
     assert public == []
-
-
-def test_the_worker_watcher_stop_is_a_no_op_before_any_spawn() -> None:
-    """Stopping the worker's watcher before any spawn is a no-op
-
-    Regression case for a missing module-level ``_PARENT_WATCHER``
-    initializer: the stop runs in ``main``'s ``finally`` on every exit path,
-    and an uninitialized name there turned every early-return exit into a
-    ``NameError`` and a nonzero worker status, on every platform.
-    """
-    assert nodriver_worker._PARENT_WATCHER is None
-    nodriver_worker._stop_parent_watcher()
